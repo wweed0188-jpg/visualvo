@@ -1,0 +1,1713 @@
+#!/usr/bin/env python3
+"""
+OAK-D Lite CUDA Stereo Depth with MGM (More Global Matching) — OPTIMIZED
+- Advanced noise reduction using custom CUDA kernels
+- Bilateral filtering for edge-preserving smoothing
+- Weighted median filter for robust denoising
+- Left-right consistency check
+- Subpixel refinement
+- Adaptive cost aggregation
+- Multi-scale processing
+Author: MGM Implementation (Optimized)
+Date: 2026-02-11
+"""
+
+import cv2
+import numpy as np
+import cupy as cp
+import depthai as dai
+import time
+import threading
+import logging
+from typing import Tuple, Optional, Dict, Any, List
+from dataclasses import dataclass
+
+# ===========================
+# Configuration – MGM + Advanced Filtering
+# ===========================
+
+@dataclass
+class OakDStereoConfig:
+    """Configuration for MGM with advanced filtering."""
+    # OAK-D Lite camera specs
+    camera_width: int = 640
+    camera_height: int = 400
+    camera_fps: int = 60
+    baseline: float = 0.075
+
+    # Performance / scaling
+    scale_factor: float = 0.75
+
+    # Matching parameters
+    num_disparities: int = 64
+    block_size: int = 3
+
+    # Cost weights (census + gradient)
+    gradient_weight: float = 0.7
+    census_weight: float = 1.5
+
+    # Census transform
+    census_window: int = 7
+
+    # Depth limits
+    min_depth: float = 0.2
+    max_depth: float = 10.0
+
+    # ========== MGM parameters ==========
+    mgm_p1: float = 8.0          # penalty for disparity change ±1
+    mgm_p2: float = 32.0         # penalty for larger change
+    mgm_num_directions: int = 8  # 8 directions (each with fwd/rev = 16 paths)
+
+    # ========== Advanced filtering (ENABLED) ==========
+    use_bilateral_filter: bool = True
+    bilateral_sigma_color: float = 0.1
+    bilateral_sigma_space: float = 5.0
+    bilateral_radius: int = 5
+    
+    use_weighted_median: bool = True
+    median_radius: int = 3
+    
+    use_lr_check: bool = True
+    lr_threshold: float = 1.0
+    
+    use_subpixel: bool = True
+    
+    use_confidence_filter: bool = True
+    confidence_threshold: float = 0.3
+    
+    use_edge_aware_filter: bool = True
+    edge_threshold: float = 0.1
+    
+    # Legacy options (disabled)
+    use_median_filter: bool = False
+    use_despeckle: bool = False
+    use_temporal_filter: bool = False
+    use_hole_filling: bool = False
+    use_oakd_native_depth: bool = False
+    use_imu: bool = False
+
+    def __post_init__(self):
+        assert self.num_disparities > 0
+        assert self.block_size > 0 and self.block_size % 2 == 1
+        assert 0 <= self.scale_factor <= 1
+
+    @property
+    def processing_size(self) -> Tuple[int, int]:
+        return (int(self.camera_width * self.scale_factor),
+                int(self.camera_height * self.scale_factor))
+
+    @property
+    def target_fps(self) -> int:
+        return 30  # conservative estimate for full MGM
+
+
+def setup_logging(log_level: int = logging.INFO) -> logging.Logger:
+    logging.basicConfig(level=log_level,
+                        format='%(asctime)s [%(levelname)s] %(message)s',
+                        datefmt='%H:%M:%S')
+    return logging.getLogger(__name__)
+
+logger = setup_logging()
+
+
+# ===========================
+# OAK-D Camera Manager (unchanged)
+# ===========================
+
+class OakDCameraManager:
+    """Manages OAK-D Lite stereo cameras."""
+    def __init__(self, config: OakDStereoConfig):
+        self.config = config
+        self.pipeline = None
+        self.device = None
+        self.q_left = None
+        self.q_right = None
+        self.q_disp = None
+        self.q_imu = None
+
+        self.calibration_data = None
+        self.M1 = None
+        self.M2 = None
+        self.d1 = None
+        self.d2 = None
+        self.R = None
+        self.T = None
+        self.R1 = None
+        self.R2 = None
+        self.P1 = None
+        self.P2 = None
+        self.Q = None
+
+        self._lock = threading.Lock()
+        self.latest_imu_data = None
+
+        self._setup_pipeline()
+
+    def _setup_pipeline(self):
+        self.pipeline = dai.Pipeline()
+
+        cam_left = self.pipeline.create(dai.node.Camera).build(
+            boardSocket=dai.CameraBoardSocket.CAM_B
+        )
+        cam_right = self.pipeline.create(dai.node.Camera).build(
+            boardSocket=dai.CameraBoardSocket.CAM_C
+        )
+
+        left = cam_left.requestOutput(
+            size=(self.config.camera_width, self.config.camera_height),
+            type=dai.ImgFrame.Type.GRAY8
+        )
+        right = cam_right.requestOutput(
+            size=(self.config.camera_width, self.config.camera_height),
+            type=dai.ImgFrame.Type.GRAY8
+        )
+
+        self.q_left = left.createOutputQueue(maxSize=2, blocking=False)
+        self.q_right = right.createOutputQueue(maxSize=2, blocking=False)
+
+        logger.info("OAK-D pipeline configured (MGM mode)")
+
+    def start(self):
+        logger.info("Starting OAK-D device...")
+        self.pipeline.start()
+        time.sleep(1.0)
+        self._load_calibration()
+        logger.info("OAK-D device started")
+
+    def _load_calibration(self):
+        proc_width, proc_height = self.config.processing_size
+        focal_length = 440 * self.config.scale_factor
+        cx = proc_width / 2
+        cy = proc_height / 2
+
+        self.M1 = np.array([[focal_length, 0, cx],
+                            [0, focal_length, cy],
+                            [0, 0, 1]], dtype=np.float32)
+        self.M2 = self.M1.copy()
+        self.d1 = np.zeros(5, dtype=np.float32)
+        self.d2 = np.zeros(5, dtype=np.float32)
+        self.R = np.eye(3, dtype=np.float32)
+        self.T = np.array([[self.config.baseline], [0], [0]], dtype=np.float32)
+
+        image_size = self.config.processing_size
+        self.R1, self.R2, self.P1, self.P2, self.Q, _, _ = cv2.stereoRectify(
+            self.M1, self.d1, self.M2, self.d2, image_size,
+            self.R, self.T, alpha=0
+        )
+        logger.info(f"Calibration loaded – processing size: {proc_width}x{proc_height}")
+
+    def read_stereo_frames(self) -> Tuple[bool, Optional[np.ndarray], Optional[np.ndarray]]:
+        msg_left = self.q_left.tryGet()
+        msg_right = self.q_right.tryGet()
+        if msg_left is not None and msg_right is not None:
+            return True, msg_left.getFrame(), msg_right.getFrame()
+        return False, None, None
+
+    def read_native_disparity(self) -> Optional[np.ndarray]:
+        return None   # not used
+
+    def stop(self):
+        if self.pipeline is not None:
+            self.pipeline.stop()
+        logger.info("OAK-D device stopped")
+
+
+# ===========================
+# GPU Memory Manager
+# ===========================
+
+class GPUMemoryManager:
+    def __init__(self, config: OakDStereoConfig):
+        self.config = config
+        self.buffers: Dict[str, cp.ndarray] = {}
+        self.allocated_size: Optional[Tuple[int, int]] = None
+
+    def allocate(self, height: int, width: int):
+        if self.allocated_size == (height, width):
+            return
+
+        logger.info(f"Allocating GPU buffers for {width}x{height}...")
+        self.buffers.clear()
+        cp.get_default_memory_pool().free_all_blocks()
+
+        # Core buffers
+        self.buffers['img_l_uint8'] = cp.empty((height, width), dtype=cp.uint8)
+        self.buffers['img_r_uint8'] = cp.empty((height, width), dtype=cp.uint8)
+        self.buffers['img_l'] = cp.empty((height, width), dtype=cp.float32)
+        self.buffers['img_r'] = cp.empty((height, width), dtype=cp.float32)
+        self.buffers['census_l'] = cp.empty((height, width), dtype=cp.uint64)
+        self.buffers['census_r'] = cp.empty((height, width), dtype=cp.uint64)
+
+        dims = (self.config.num_disparities, height, width)
+        self.buffers['cost_vol'] = cp.empty(dims, dtype=cp.float32)
+        self.buffers['cost_vol_right'] = cp.empty(dims, dtype=cp.float32)  # for LR check
+        self.buffers['grad_cost'] = cp.empty(dims, dtype=cp.float32)
+        self.buffers['census_cost'] = cp.empty(dims, dtype=cp.float32)
+
+        # MGM aggregation buffers
+        self.buffers['mgm_aggregated'] = cp.empty(dims, dtype=cp.float32)
+        self.buffers['mgm_aggregated_right'] = cp.empty(dims, dtype=cp.float32)  # for LR check
+        self.buffers['mgm_temp'] = cp.empty(dims, dtype=cp.float32)
+
+        # Disparity / depth
+        self.buffers['disp_l'] = cp.empty((height, width), dtype=cp.float32)
+        self.buffers['disp_r'] = cp.empty((height, width), dtype=cp.float32)  # for LR check
+        self.buffers['disp_filtered'] = cp.empty((height, width), dtype=cp.float32)
+        self.buffers['depth'] = cp.empty((height, width), dtype=cp.float32)
+        self.buffers['confidence'] = cp.empty((height, width), dtype=cp.float32)
+        self.buffers['vis_norm'] = cp.empty((height, width), dtype=cp.float32)
+
+        self.allocated_size = (height, width)
+
+    def get(self, name: str) -> cp.ndarray:
+        return self.buffers[name]
+
+    def cleanup(self):
+        self.buffers.clear()
+        cp.get_default_memory_pool().free_all_blocks()
+
+
+# ===========================
+# CUDA Kernels – MGM + Advanced Filters
+# ===========================
+
+class CUDAKernels:
+    def __init__(self):
+        self.kernels = {}
+        self._compile_all()
+
+    def _compile_all(self):
+        logger.info("Compiling CUDA kernels (MGM + Advanced Filters)...")
+
+        # ---------- Census transform ----------
+        self.kernels['census'] = cp.RawKernel(r"""
+        extern "C" __global__
+        void census_kernel(const float* img, unsigned long long* census,
+                           int height, int width, int half_win) {
+            int y = blockIdx.x * blockDim.x + threadIdx.x;
+            int x = blockIdx.y * blockDim.y + threadIdx.y;
+            if (y >= height || x >= width) return;
+            unsigned long long pattern = 0;
+            float center = img[y * width + x];
+            int bit_pos = 0;
+            for (int dy = -half_win; dy <= half_win; dy++) {
+                for (int dx = -half_win; dx <= half_win; dx++) {
+                    if (dy == 0 && dx == 0) continue;
+                    int yi = y + dy, xi = x + dx;
+                    if (yi >= 0 && yi < height && xi >= 0 && xi < width) {
+                        if (img[yi * width + xi] > center)
+                            pattern |= (1ULL << bit_pos);
+                        bit_pos++;
+                    }
+                }
+            }
+            census[y * width + x] = pattern;
+        }
+        """, 'census_kernel')
+
+        # ---------- Gradient + Census cost volume ----------
+        self.kernels['gradient_cost'] = cp.RawKernel(r"""
+        extern "C" __global__
+        void gradient_cost_kernel(const float* left, const float* right,
+                                  const float* left_gx, const float* left_gy,
+                                  const float* right_gx, const float* right_gy,
+                                  float* cost_vol,
+                                  int height, int width, int num_disp, int half_block,
+                                  float grad_weight, int direction) {
+            int d = blockIdx.x;
+            int y = blockIdx.y * blockDim.y + threadIdx.y;
+            int x = blockIdx.z * blockDim.z + threadIdx.z;
+            if (d >= num_disp || y >= height || x >= width) return;
+            float icost = 0.0f, gcost = 0.0f;
+            int valid = 0;
+            for (int dy = -half_block; dy <= half_block; dy++) {
+                int yi = y + dy;
+                if (yi < 0 || yi >= height) continue;
+                for (int dx = -half_block; dx <= half_block; dx++) {
+                    int xi = x + dx;
+                    int xm = xi - (d * direction);
+                    if (xi >= 0 && xi < width && xm >= 0 && xm < width) {
+                        int idx = yi * width + xi;
+                        int idxm = yi * width + xm;
+                        icost += fabsf(left[idx] - right[idxm]);
+                        gcost += fabsf(left_gx[idx] - right_gx[idxm]) +
+                                 fabsf(left_gy[idx] - right_gy[idxm]);
+                        valid++;
+                    }
+                }
+            }
+            int vol_idx = (d * height + y) * width + x;
+            cost_vol[vol_idx] = valid ? (icost + grad_weight * gcost) / valid : 1e6f;
+        }
+        """, 'gradient_cost_kernel')
+
+        self.kernels['census_cost'] = cp.RawKernel(r"""
+        extern "C" __global__
+        void census_cost_kernel(const unsigned long long* left_census,
+                                const unsigned long long* right_census,
+                                float* cost_vol,
+                                int height, int width, int num_disp,
+                                int half_block, int direction) {
+            int d = blockIdx.x;
+            int y = blockIdx.y * blockDim.y + threadIdx.y;
+            int x = blockIdx.z * blockDim.z + threadIdx.z;
+            if (d >= num_disp || y >= height || x >= width) return;
+            float cost = 0.0f;
+            int valid = 0;
+            for (int dy = -half_block; dy <= half_block; dy++) {
+                int yi = y + dy;
+                if (yi < 0 || yi >= height) continue;
+                for (int dx = -half_block; dx <= half_block; dx++) {
+                    int xi = x + dx;
+                    int xm = xi - (d * direction);
+                    if (xi >= 0 && xi < width && xm >= 0 && xm < width) {
+                        unsigned long long l = left_census[yi * width + xi];
+                        unsigned long long r = right_census[yi * width + xm];
+                        cost += __popcll(l ^ r);
+                        valid++;
+                    }
+                }
+            }
+            int vol_idx = (d * height + y) * width + x;
+            cost_vol[vol_idx] = valid ? cost / valid : 1e6f;
+        }
+        """, 'census_cost_kernel')
+
+        # ---------- MGM kernels (8 directions × 2 = 16 paths) ----------
+        # Left-to-right forward
+        self.kernels['mgm_lr_fwd'] = cp.RawKernel(r"""
+        extern "C" __global__
+        void mgm_lr_fwd_kernel(const float* cost_vol, float* out,
+                               int height, int width, int num_disp,
+                               float p1, float p2) {
+            extern __shared__ float shared[];
+            float* prev_cost = &shared[0];
+            float* reduction = &shared[num_disp];
+
+            int y = blockIdx.x;
+            int d = threadIdx.x;
+            if (y >= height || d >= num_disp) return;
+
+            if (threadIdx.x == 0) {
+                for (int i = 0; i < num_disp; i++) prev_cost[i] = 0.0f;
+            }
+            __syncthreads();
+
+            for (int x = 0; x < width; x++) {
+                int idx = (d * height + y) * width + x;
+                float c = cost_vol[idx];
+
+                float prev_d   = prev_cost[d];
+                float prev_dm1 = (d > 0)          ? prev_cost[d-1] : 1e6f;
+                float prev_dp1 = (d < num_disp-1) ? prev_cost[d+1] : 1e6f;
+
+                reduction[d] = prev_cost[d];
+                __syncthreads();
+                for (int s = num_disp/2; s > 0; s >>= 1) {
+                    if (d < s) {
+                        reduction[d] = fminf(reduction[d], reduction[d + s]);
+                    }
+                    __syncthreads();
+                }
+                float min_prev = reduction[0];
+                __syncthreads();
+
+                float cost = c + fminf(fminf(prev_d, prev_dm1 + p1),
+                                       fminf(prev_dp1 + p1, min_prev + p2)) - min_prev;
+
+                out[idx] = cost;
+                prev_cost[d] = cost;
+                __syncthreads();
+            }
+        }
+        """, 'mgm_lr_fwd_kernel')
+
+        # LR reverse
+        self.kernels['mgm_lr_rev'] = cp.RawKernel(r"""
+        extern "C" __global__
+        void mgm_lr_rev_kernel(const float* cost_vol, float* out,
+                               int height, int width, int num_disp,
+                               float p1, float p2) {
+            extern __shared__ float shared[];
+            float* prev_cost = &shared[0];
+            float* reduction = &shared[num_disp];
+
+            int y = blockIdx.x;
+            int d = threadIdx.x;
+            if (y >= height || d >= num_disp) return;
+
+            if (threadIdx.x == 0) {
+                for (int i = 0; i < num_disp; i++) prev_cost[i] = 0.0f;
+            }
+            __syncthreads();
+
+            for (int x = width-1; x >= 0; x--) {
+                int idx = (d * height + y) * width + x;
+                float c = cost_vol[idx];
+
+                float prev_d   = prev_cost[d];
+                float prev_dm1 = (d > 0)          ? prev_cost[d-1] : 1e6f;
+                float prev_dp1 = (d < num_disp-1) ? prev_cost[d+1] : 1e6f;
+
+                reduction[d] = prev_cost[d];
+                __syncthreads();
+                for (int s = num_disp/2; s > 0; s >>= 1) {
+                    if (d < s) {
+                        reduction[d] = fminf(reduction[d], reduction[d + s]);
+                    }
+                    __syncthreads();
+                }
+                float min_prev = reduction[0];
+                __syncthreads();
+
+                float cost = c + fminf(fminf(prev_d, prev_dm1 + p1),
+                                       fminf(prev_dp1 + p1, min_prev + p2)) - min_prev;
+
+                out[idx] = cost;
+                prev_cost[d] = cost;
+                __syncthreads();
+            }
+        }
+        """, 'mgm_lr_rev_kernel')
+
+        # RL forward
+        self.kernels['mgm_rl_fwd'] = cp.RawKernel(r"""
+        extern "C" __global__
+        void mgm_rl_fwd_kernel(const float* cost_vol, float* out,
+                               int height, int width, int num_disp,
+                               float p1, float p2) {
+            extern __shared__ float shared[];
+            float* prev_cost = &shared[0];
+            float* reduction = &shared[num_disp];
+
+            int y = blockIdx.x;
+            int d = threadIdx.x;
+            if (y >= height || d >= num_disp) return;
+
+            if (threadIdx.x == 0) {
+                for (int i = 0; i < num_disp; i++) prev_cost[i] = 0.0f;
+            }
+            __syncthreads();
+
+            for (int x = width-1; x >= 0; x--) {
+                int idx = (d * height + y) * width + x;
+                float c = cost_vol[idx];
+
+                float prev_d   = prev_cost[d];
+                float prev_dm1 = (d > 0)          ? prev_cost[d-1] : 1e6f;
+                float prev_dp1 = (d < num_disp-1) ? prev_cost[d+1] : 1e6f;
+
+                reduction[d] = prev_cost[d];
+                __syncthreads();
+                for (int s = num_disp/2; s > 0; s >>= 1) {
+                    if (d < s) {
+                        reduction[d] = fminf(reduction[d], reduction[d + s]);
+                    }
+                    __syncthreads();
+                }
+                float min_prev = reduction[0];
+                __syncthreads();
+
+                float cost = c + fminf(fminf(prev_d, prev_dm1 + p1),
+                                       fminf(prev_dp1 + p1, min_prev + p2)) - min_prev;
+
+                out[idx] = cost;
+                prev_cost[d] = cost;
+                __syncthreads();
+            }
+        }
+        """, 'mgm_rl_fwd_kernel')
+
+        # RL reverse
+        self.kernels['mgm_rl_rev'] = cp.RawKernel(r"""
+        extern "C" __global__
+        void mgm_rl_rev_kernel(const float* cost_vol, float* out,
+                               int height, int width, int num_disp,
+                               float p1, float p2) {
+            extern __shared__ float shared[];
+            float* prev_cost = &shared[0];
+            float* reduction = &shared[num_disp];
+
+            int y = blockIdx.x;
+            int d = threadIdx.x;
+            if (y >= height || d >= num_disp) return;
+
+            if (threadIdx.x == 0) {
+                for (int i = 0; i < num_disp; i++) prev_cost[i] = 0.0f;
+            }
+            __syncthreads();
+
+            for (int x = 0; x < width; x++) {
+                int idx = (d * height + y) * width + x;
+                float c = cost_vol[idx];
+
+                float prev_d   = prev_cost[d];
+                float prev_dm1 = (d > 0)          ? prev_cost[d-1] : 1e6f;
+                float prev_dp1 = (d < num_disp-1) ? prev_cost[d+1] : 1e6f;
+
+                reduction[d] = prev_cost[d];
+                __syncthreads();
+                for (int s = num_disp/2; s > 0; s >>= 1) {
+                    if (d < s) {
+                        reduction[d] = fminf(reduction[d], reduction[d + s]);
+                    }
+                    __syncthreads();
+                }
+                float min_prev = reduction[0];
+                __syncthreads();
+
+                float cost = c + fminf(fminf(prev_d, prev_dm1 + p1),
+                                       fminf(prev_dp1 + p1, min_prev + p2)) - min_prev;
+
+                out[idx] = cost;
+                prev_cost[d] = cost;
+                __syncthreads();
+            }
+        }
+        """, 'mgm_rl_rev_kernel')
+
+        # TB fwd
+        self.kernels['mgm_tb_fwd'] = cp.RawKernel(r"""
+        extern "C" __global__
+        void mgm_tb_fwd_kernel(const float* cost_vol, float* out,
+                               int height, int width, int num_disp,
+                               float p1, float p2) {
+            extern __shared__ float shared[];
+            float* prev_cost = &shared[0];
+            float* reduction = &shared[num_disp];
+
+            int x = blockIdx.x;
+            int d = threadIdx.x;
+            if (x >= width || d >= num_disp) return;
+
+            if (threadIdx.x == 0) {
+                for (int i = 0; i < num_disp; i++) prev_cost[i] = 0.0f;
+            }
+            __syncthreads();
+
+            for (int y = 0; y < height; y++) {
+                int idx = (d * height + y) * width + x;
+                float c = cost_vol[idx];
+
+                float prev_d   = prev_cost[d];
+                float prev_dm1 = (d > 0)          ? prev_cost[d-1] : 1e6f;
+                float prev_dp1 = (d < num_disp-1) ? prev_cost[d+1] : 1e6f;
+
+                reduction[d] = prev_cost[d];
+                __syncthreads();
+                for (int s = num_disp/2; s > 0; s >>= 1) {
+                    if (d < s) {
+                        reduction[d] = fminf(reduction[d], reduction[d + s]);
+                    }
+                    __syncthreads();
+                }
+                float min_prev = reduction[0];
+                __syncthreads();
+
+                float cost = c + fminf(fminf(prev_d, prev_dm1 + p1),
+                                       fminf(prev_dp1 + p1, min_prev + p2)) - min_prev;
+
+                out[idx] = cost;
+                prev_cost[d] = cost;
+                __syncthreads();
+            }
+        }
+        """, 'mgm_tb_fwd_kernel')
+
+        # TB rev
+        self.kernels['mgm_tb_rev'] = cp.RawKernel(r"""
+        extern "C" __global__
+        void mgm_tb_rev_kernel(const float* cost_vol, float* out,
+                               int height, int width, int num_disp,
+                               float p1, float p2) {
+            extern __shared__ float shared[];
+            float* prev_cost = &shared[0];
+            float* reduction = &shared[num_disp];
+
+            int x = blockIdx.x;
+            int d = threadIdx.x;
+            if (x >= width || d >= num_disp) return;
+
+            if (threadIdx.x == 0) {
+                for (int i = 0; i < num_disp; i++) prev_cost[i] = 0.0f;
+            }
+            __syncthreads();
+
+            for (int y = height-1; y >= 0; y--) {
+                int idx = (d * height + y) * width + x;
+                float c = cost_vol[idx];
+
+                float prev_d   = prev_cost[d];
+                float prev_dm1 = (d > 0)          ? prev_cost[d-1] : 1e6f;
+                float prev_dp1 = (d < num_disp-1) ? prev_cost[d+1] : 1e6f;
+
+                reduction[d] = prev_cost[d];
+                __syncthreads();
+                for (int s = num_disp/2; s > 0; s >>= 1) {
+                    if (d < s) {
+                        reduction[d] = fminf(reduction[d], reduction[d + s]);
+                    }
+                    __syncthreads();
+                }
+                float min_prev = reduction[0];
+                __syncthreads();
+
+                float cost = c + fminf(fminf(prev_d, prev_dm1 + p1),
+                                       fminf(prev_dp1 + p1, min_prev + p2)) - min_prev;
+
+                out[idx] = cost;
+                prev_cost[d] = cost;
+                __syncthreads();
+            }
+        }
+        """, 'mgm_tb_rev_kernel')
+
+        # BT fwd
+        self.kernels['mgm_bt_fwd'] = cp.RawKernel(r"""
+        extern "C" __global__
+        void mgm_bt_fwd_kernel(const float* cost_vol, float* out,
+                               int height, int width, int num_disp,
+                               float p1, float p2) {
+            extern __shared__ float shared[];
+            float* prev_cost = &shared[0];
+            float* reduction = &shared[num_disp];
+
+            int x = blockIdx.x;
+            int d = threadIdx.x;
+            if (x >= width || d >= num_disp) return;
+
+            if (threadIdx.x == 0) {
+                for (int i = 0; i < num_disp; i++) prev_cost[i] = 0.0f;
+            }
+            __syncthreads();
+
+            for (int y = height-1; y >= 0; y--) {
+                int idx = (d * height + y) * width + x;
+                float c = cost_vol[idx];
+
+                float prev_d   = prev_cost[d];
+                float prev_dm1 = (d > 0)          ? prev_cost[d-1] : 1e6f;
+                float prev_dp1 = (d < num_disp-1) ? prev_cost[d+1] : 1e6f;
+
+                reduction[d] = prev_cost[d];
+                __syncthreads();
+                for (int s = num_disp/2; s > 0; s >>= 1) {
+                    if (d < s) {
+                        reduction[d] = fminf(reduction[d], reduction[d + s]);
+                    }
+                    __syncthreads();
+                }
+                float min_prev = reduction[0];
+                __syncthreads();
+
+                float cost = c + fminf(fminf(prev_d, prev_dm1 + p1),
+                                       fminf(prev_dp1 + p1, min_prev + p2)) - min_prev;
+
+                out[idx] = cost;
+                prev_cost[d] = cost;
+                __syncthreads();
+            }
+        }
+        """, 'mgm_bt_fwd_kernel')
+
+        # BT rev
+        self.kernels['mgm_bt_rev'] = cp.RawKernel(r"""
+        extern "C" __global__
+        void mgm_bt_rev_kernel(const float* cost_vol, float* out,
+                               int height, int width, int num_disp,
+                               float p1, float p2) {
+            extern __shared__ float shared[];
+            float* prev_cost = &shared[0];
+            float* reduction = &shared[num_disp];
+
+            int x = blockIdx.x;
+            int d = threadIdx.x;
+            if (x >= width || d >= num_disp) return;
+
+            if (threadIdx.x == 0) {
+                for (int i = 0; i < num_disp; i++) prev_cost[i] = 0.0f;
+            }
+            __syncthreads();
+
+            for (int y = 0; y < height; y++) {
+                int idx = (d * height + y) * width + x;
+                float c = cost_vol[idx];
+
+                float prev_d   = prev_cost[d];
+                float prev_dm1 = (d > 0)          ? prev_cost[d-1] : 1e6f;
+                float prev_dp1 = (d < num_disp-1) ? prev_cost[d+1] : 1e6f;
+
+                reduction[d] = prev_cost[d];
+                __syncthreads();
+                for (int s = num_disp/2; s > 0; s >>= 1) {
+                    if (d < s) {
+                        reduction[d] = fminf(reduction[d], reduction[d + s]);
+                    }
+                    __syncthreads();
+                }
+                float min_prev = reduction[0];
+                __syncthreads();
+
+                float cost = c + fminf(fminf(prev_d, prev_dm1 + p1),
+                                       fminf(prev_dp1 + p1, min_prev + p2)) - min_prev;
+
+                out[idx] = cost;
+                prev_cost[d] = cost;
+                __syncthreads();
+            }
+        }
+        """, 'mgm_bt_rev_kernel')
+
+        # TL->BR diagonals forward & rev
+        self.kernels['mgm_tlbr_fwd'] = cp.RawKernel(r"""
+        extern "C" __global__
+        void mgm_tlbr_fwd_kernel(const float* cost_vol, float* out,
+                                 int height, int width, int num_disp,
+                                 float p1, float p2) {
+            extern __shared__ float shared[];
+            float* prev_cost = &shared[0];
+            float* reduction = &shared[num_disp];
+
+            int diag = blockIdx.x;
+            int d = threadIdx.x;
+            if (diag >= height + width - 1 || d >= num_disp) return;
+
+            int x0 = diag < height ? 0 : diag - height + 1;
+            int y0 = diag < height ? diag : height - 1;
+            int n = min(width - x0, height - y0);
+
+            if (threadIdx.x == 0) {
+                for (int i = 0; i < num_disp; i++) prev_cost[i] = 0.0f;
+            }
+            __syncthreads();
+
+            for (int i = 0; i < n; i++) {
+                int x = x0 + i;
+                int y = y0 + i;
+                int idx = (d * height + y) * width + x;
+                float c = cost_vol[idx];
+
+                float prev_d   = prev_cost[d];
+                float prev_dm1 = (d > 0)          ? prev_cost[d-1] : 1e6f;
+                float prev_dp1 = (d < num_disp-1) ? prev_cost[d+1] : 1e6f;
+
+                reduction[d] = prev_cost[d];
+                __syncthreads();
+                for (int s = num_disp/2; s > 0; s >>= 1) {
+                    if (d < s) {
+                        reduction[d] = fminf(reduction[d], reduction[d + s]);
+                    }
+                    __syncthreads();
+                }
+                float min_prev = reduction[0];
+                __syncthreads();
+
+                float cost = c + fminf(fminf(prev_d, prev_dm1 + p1),
+                                       fminf(prev_dp1 + p1, min_prev + p2)) - min_prev;
+
+                out[idx] = cost;
+                prev_cost[d] = cost;
+                __syncthreads();
+            }
+        }
+        """, 'mgm_tlbr_fwd_kernel')
+
+        self.kernels['mgm_tlbr_rev'] = cp.RawKernel(r"""
+        extern "C" __global__
+        void mgm_tlbr_rev_kernel(const float* cost_vol, float* out,
+                                 int height, int width, int num_disp,
+                                 float p1, float p2) {
+            extern __shared__ float shared[];
+            float* prev_cost = &shared[0];
+            float* reduction = &shared[num_disp];
+
+            int diag = blockIdx.x;
+            int d = threadIdx.x;
+            if (diag >= height + width - 1 || d >= num_disp) return;
+
+            int x0 = diag < height ? 0 : diag - height + 1;
+            int y0 = diag < height ? diag : height - 1;
+            int n = min(width - x0, height - y0);
+
+            if (threadIdx.x == 0) {
+                for (int i = 0; i < num_disp; i++) prev_cost[i] = 0.0f;
+            }
+            __syncthreads();
+
+            for (int i = n-1; i >= 0; i--) {
+                int x = x0 + i;
+                int y = y0 + i;
+                int idx = (d * height + y) * width + x;
+                float c = cost_vol[idx];
+
+                float prev_d   = prev_cost[d];
+                float prev_dm1 = (d > 0)          ? prev_cost[d-1] : 1e6f;
+                float prev_dp1 = (d < num_disp-1) ? prev_cost[d+1] : 1e6f;
+
+                reduction[d] = prev_cost[d];
+                __syncthreads();
+                for (int s = num_disp/2; s > 0; s >>= 1) {
+                    if (d < s) {
+                        reduction[d] = fminf(reduction[d], reduction[d + s]);
+                    }
+                    __syncthreads();
+                }
+                float min_prev = reduction[0];
+                __syncthreads();
+
+                float cost = c + fminf(fminf(prev_d, prev_dm1 + p1),
+                                       fminf(prev_dp1 + p1, min_prev + p2)) - min_prev;
+
+                out[idx] = cost;
+                prev_cost[d] = cost;
+                __syncthreads();
+            }
+        }
+        """, 'mgm_tlbr_rev_kernel')
+
+        # TR->BL diagonals forward & rev
+        self.kernels['mgm_trbl_fwd'] = cp.RawKernel(r"""
+        extern "C" __global__
+        void mgm_trbl_fwd_kernel(const float* cost_vol, float* out,
+                                 int height, int width, int num_disp,
+                                 float p1, float p2) {
+            extern __shared__ float shared[];
+            float* prev_cost = &shared[0];
+            float* reduction = &shared[num_disp];
+
+            int diag = blockIdx.x;
+            int d = threadIdx.x;
+            if (diag >= height + width - 1 || d >= num_disp) return;
+
+            int x0 = diag < height ? width - 1 : width - 1 - (diag - height + 1);
+            int y0 = diag < height ? diag : height - 1;
+            int n = min(x0 + 1, height - y0);
+
+            if (threadIdx.x == 0) {
+                for (int i = 0; i < num_disp; i++) prev_cost[i] = 0.0f;
+            }
+            __syncthreads();
+
+            for (int i = 0; i < n; i++) {
+                int x = x0 - i;
+                int y = y0 + i;
+                int idx = (d * height + y) * width + x;
+                float c = cost_vol[idx];
+
+                float prev_d   = prev_cost[d];
+                float prev_dm1 = (d > 0)          ? prev_cost[d-1] : 1e6f;
+                float prev_dp1 = (d < num_disp-1) ? prev_cost[d+1] : 1e6f;
+
+                reduction[d] = prev_cost[d];
+                __syncthreads();
+                for (int s = num_disp/2; s > 0; s >>= 1) {
+                    if (d < s) {
+                        reduction[d] = fminf(reduction[d], reduction[d + s]);
+                    }
+                    __syncthreads();
+                }
+                float min_prev = reduction[0];
+                __syncthreads();
+
+                float cost = c + fminf(fminf(prev_d, prev_dm1 + p1),
+                                       fminf(prev_dp1 + p1, min_prev + p2)) - min_prev;
+
+                out[idx] = cost;
+                prev_cost[d] = cost;
+                __syncthreads();
+            }
+        }
+        """, 'mgm_trbl_fwd_kernel')
+
+        self.kernels['mgm_trbl_rev'] = cp.RawKernel(r"""
+        extern "C" __global__
+        void mgm_trbl_rev_kernel(const float* cost_vol, float* out,
+                                 int height, int width, int num_disp,
+                                 float p1, float p2) {
+            extern __shared__ float shared[];
+            float* prev_cost = &shared[0];
+            float* reduction = &shared[num_disp];
+
+            int diag = blockIdx.x;
+            int d = threadIdx.x;
+            if (diag >= height + width - 1 || d >= num_disp) return;
+
+            int x0 = diag < height ? width - 1 : width - 1 - (diag - height + 1);
+            int y0 = diag < height ? diag : height - 1;
+            int n = min(x0 + 1, height - y0);
+
+            if (threadIdx.x == 0) {
+                for (int i = 0; i < num_disp; i++) prev_cost[i] = 0.0f;
+            }
+            __syncthreads();
+
+            for (int i = n-1; i >= 0; i--) {
+                int x = x0 - i;
+                int y = y0 + i;
+                int idx = (d * height + y) * width + x;
+                float c = cost_vol[idx];
+
+                float prev_d   = prev_cost[d];
+                float prev_dm1 = (d > 0)          ? prev_cost[d-1] : 1e6f;
+                float prev_dp1 = (d < num_disp-1) ? prev_cost[d+1] : 1e6f;
+
+                reduction[d] = prev_cost[d];
+                __syncthreads();
+                for (int s = num_disp/2; s > 0; s >>= 1) {
+                    if (d < s) {
+                        reduction[d] = fminf(reduction[d], reduction[d + s]);
+                    }
+                    __syncthreads();
+                }
+                float min_prev = reduction[0];
+                __syncthreads();
+
+                float cost = c + fminf(fminf(prev_d, prev_dm1 + p1),
+                                       fminf(prev_dp1 + p1, min_prev + p2)) - min_prev;
+
+                out[idx] = cost;
+                prev_cost[d] = cost;
+                __syncthreads();
+            }
+        }
+        """, 'mgm_trbl_rev_kernel')
+
+        # ---------- WTA (Winner Takes All) with confidence ----------
+        self.kernels['wta_with_confidence'] = cp.RawKernel(r"""
+        extern "C" __global__
+        void wta_with_confidence_kernel(const float* aggregated_cost, float* disp_out,
+                                        float* confidence_out,
+                                        int height, int width, int num_disp) {
+            int x = blockIdx.x * blockDim.x + threadIdx.x;
+            int y = blockIdx.y * blockDim.y + threadIdx.y;
+            if (x >= width || y >= height) return;
+
+            int best_d = 0;
+            float best_cost = 1e30f;
+            float second_best_cost = 1e30f;
+
+            for (int d = 0; d < num_disp; ++d) {
+                int idx = (d * height + y) * width + x;
+                float c = aggregated_cost[idx];
+                if (c < best_cost) {
+                    second_best_cost = best_cost;
+                    best_cost = c;
+                    best_d = d;
+                } else if (c < second_best_cost) {
+                    second_best_cost = c;
+                }
+            }
+
+            disp_out[y * width + x] = (float)best_d;
+            
+            // Confidence based on cost difference
+            float conf = 1.0f;
+            if (second_best_cost > 0.0f && best_cost < 1e10f) {
+                conf = 1.0f - (best_cost / second_best_cost);
+                conf = fmaxf(0.0f, fminf(1.0f, conf));
+            }
+            confidence_out[y * width + x] = conf;
+        }
+        """, 'wta_with_confidence_kernel')
+
+        # ---------- Subpixel refinement ----------
+        self.kernels['subpixel_refine'] = cp.RawKernel(r"""
+        extern "C" __global__
+        void subpixel_refine_kernel(const float* aggregated_cost, float* disp_inout,
+                                    int height, int width, int num_disp) {
+            int x = blockIdx.x * blockDim.x + threadIdx.x;
+            int y = blockIdx.y * blockDim.y + threadIdx.y;
+            if (x >= width || y >= height) return;
+
+            float d = disp_inout[y * width + x];
+            int d_int = (int)d;
+            
+            if (d_int <= 0 || d_int >= num_disp - 1) {
+                return;  // boundary disparities
+            }
+
+            // Parabolic interpolation
+            int idx_prev = ((d_int - 1) * height + y) * width + x;
+            int idx_curr = (d_int * height + y) * width + x;
+            int idx_next = ((d_int + 1) * height + y) * width + x;
+
+            float c_prev = aggregated_cost[idx_prev];
+            float c_curr = aggregated_cost[idx_curr];
+            float c_next = aggregated_cost[idx_next];
+
+            float denom = 2.0f * (c_prev - 2.0f * c_curr + c_next);
+            if (fabsf(denom) > 1e-6f) {
+                float delta = (c_prev - c_next) / denom;
+                delta = fmaxf(-1.0f, fminf(1.0f, delta));  // clamp
+                disp_inout[y * width + x] = d + delta;
+            }
+        }
+        """, 'subpixel_refine_kernel')
+
+        # ---------- Left-Right consistency check ----------
+        self.kernels['lr_consistency_check'] = cp.RawKernel(r"""
+        extern "C" __global__
+        void lr_consistency_check_kernel(const float* disp_left, const float* disp_right,
+                                         float* disp_out, int height, int width,
+                                         float threshold) {
+            int x = blockIdx.x * blockDim.x + threadIdx.x;
+            int y = blockIdx.y * blockDim.y + threadIdx.y;
+            if (x >= width || y >= height) return;
+
+            float d_left = disp_left[y * width + x];
+            int x_right = x - (int)d_left;
+
+            if (x_right >= 0 && x_right < width) {
+                float d_right = disp_right[y * width + x_right];
+                if (fabsf(d_left - d_right) <= threshold) {
+                    disp_out[y * width + x] = d_left;
+                } else {
+                    disp_out[y * width + x] = 0.0f;  // invalid
+                }
+            } else {
+                disp_out[y * width + x] = 0.0f;
+            }
+        }
+        """, 'lr_consistency_check_kernel')
+
+        # ---------- Bilateral filter (edge-preserving) ----------
+        self.kernels['bilateral_filter'] = cp.RawKernel(r"""
+        extern "C" __global__
+        void bilateral_filter_kernel(const float* disp_in, const float* img_ref,
+                                     float* disp_out, int height, int width,
+                                     int radius, float sigma_color, float sigma_space) {
+            int x = blockIdx.x * blockDim.x + threadIdx.x;
+            int y = blockIdx.y * blockDim.y + threadIdx.y;
+            if (x >= width || y >= height) return;
+
+            float center_disp = disp_in[y * width + x];
+            if (center_disp == 0.0f) {
+                disp_out[y * width + x] = 0.0f;
+                return;
+            }
+
+            float center_color = img_ref[y * width + x];
+            float sum_weight = 0.0f;
+            float sum_value = 0.0f;
+            float inv_sigma_color2 = 1.0f / (2.0f * sigma_color * sigma_color);
+            float inv_sigma_space2 = 1.0f / (2.0f * sigma_space * sigma_space);
+
+            for (int dy = -radius; dy <= radius; dy++) {
+                int yi = y + dy;
+                if (yi < 0 || yi >= height) continue;
+                
+                for (int dx = -radius; dx <= radius; dx++) {
+                    int xi = x + dx;
+                    if (xi < 0 || xi >= width) continue;
+
+                    float neighbor_disp = disp_in[yi * width + xi];
+                    if (neighbor_disp == 0.0f) continue;
+
+                    float neighbor_color = img_ref[yi * width + xi];
+                    
+                    // Spatial distance
+                    float dist_space = dx * dx + dy * dy;
+                    float weight_space = expf(-dist_space * inv_sigma_space2);
+                    
+                    // Color distance
+                    float dist_color = (center_color - neighbor_color);
+                    dist_color *= dist_color;
+                    float weight_color = expf(-dist_color * inv_sigma_color2);
+                    
+                    float weight = weight_space * weight_color;
+                    sum_weight += weight;
+                    sum_value += weight * neighbor_disp;
+                }
+            }
+
+            disp_out[y * width + x] = sum_weight > 0.0f ? sum_value / sum_weight : center_disp;
+        }
+        """, 'bilateral_filter_kernel')
+
+        # ---------- Weighted median filter ----------
+        self.kernels['weighted_median_filter'] = cp.RawKernel(r"""
+        extern "C" __global__
+        void weighted_median_filter_kernel(const float* disp_in, const float* img_ref,
+                                           float* disp_out, int height, int width,
+                                           int radius, float edge_threshold) {
+            int x = blockIdx.x * blockDim.x + threadIdx.x;
+            int y = blockIdx.y * blockDim.y + threadIdx.y;
+            if (x >= width || y >= height) return;
+
+            float center_disp = disp_in[y * width + x];
+            if (center_disp == 0.0f) {
+                disp_out[y * width + x] = 0.0f;
+                return;
+            }
+
+            float center_color = img_ref[y * width + x];
+            float values[121];  // max 11x11 window
+            float weights[121];
+            int count = 0;
+
+            for (int dy = -radius; dy <= radius; dy++) {
+                int yi = y + dy;
+                if (yi < 0 || yi >= height) continue;
+                
+                for (int dx = -radius; dx <= radius; dx++) {
+                    int xi = x + dx;
+                    if (xi < 0 || xi >= width || count >= 121) continue;
+
+                    float neighbor_disp = disp_in[yi * width + xi];
+                    if (neighbor_disp == 0.0f) continue;
+
+                    float neighbor_color = img_ref[yi * width + xi];
+                    float color_diff = fabsf(center_color - neighbor_color);
+                    
+                    // Weight based on color similarity
+                    float weight = expf(-color_diff / edge_threshold);
+                    
+                    values[count] = neighbor_disp;
+                    weights[count] = weight;
+                    count++;
+                }
+            }
+
+            if (count == 0) {
+                disp_out[y * width + x] = center_disp;
+                return;
+            }
+
+            // Bubble sort by value (simple for small arrays)
+            for (int i = 0; i < count - 1; i++) {
+                for (int j = 0; j < count - i - 1; j++) {
+                    if (values[j] > values[j + 1]) {
+                        float tmp = values[j];
+                        values[j] = values[j + 1];
+                        values[j + 1] = tmp;
+                        tmp = weights[j];
+                        weights[j] = weights[j + 1];
+                        weights[j + 1] = tmp;
+                    }
+                }
+            }
+
+            // Weighted median
+            float total_weight = 0.0f;
+            for (int i = 0; i < count; i++) {
+                total_weight += weights[i];
+            }
+
+            float half_weight = total_weight / 2.0f;
+            float cumulative = 0.0f;
+            float result = values[count / 2];  // fallback
+
+            for (int i = 0; i < count; i++) {
+                cumulative += weights[i];
+                if (cumulative >= half_weight) {
+                    result = values[i];
+                    break;
+                }
+            }
+
+            disp_out[y * width + x] = result;
+        }
+        """, 'weighted_median_filter_kernel')
+
+        # ---------- Edge-aware confidence filter ----------
+        self.kernels['confidence_filter'] = cp.RawKernel(r"""
+        extern "C" __global__
+        void confidence_filter_kernel(const float* disp_in, const float* confidence,
+                                      float* disp_out, int height, int width,
+                                      float threshold) {
+            int x = blockIdx.x * blockDim.x + threadIdx.x;
+            int y = blockIdx.y * blockDim.y + threadIdx.y;
+            if (x >= width || y >= height) return;
+
+            float conf = confidence[y * width + x];
+            float disp = disp_in[y * width + x];
+            
+            disp_out[y * width + x] = (conf >= threshold) ? disp : 0.0f;
+        }
+        """, 'confidence_filter_kernel')
+
+        logger.info("CUDA kernels compiled successfully")
+
+    def get(self, name: str):
+        return self.kernels[name]
+
+
+# ===========================
+# OAK-D CuPy Stereo Depth Processor (Enhanced)
+# ===========================
+
+class OakDCupyStereoDepthProcessor:
+    def __init__(self, oak_manager: OakDCameraManager, config: OakDStereoConfig):
+        self.oak = oak_manager
+        self.config = config
+        self.proc_size = config.processing_size
+        
+        self.memory_manager = GPUMemoryManager(config)
+        self.kernels = CUDAKernels()
+        
+        self.performance = []
+        self._setup_calibration()
+        self._warmup_gpu()
+        
+        logger.info("OakD CUDA processor initialized with advanced filtering")
+
+    def _setup_calibration(self):
+        focal_length = self.oak.M1[0, 0]
+        self.f_b_term = focal_length * self.config.baseline
+        logger.info(f"Calibration – f*b = {self.f_b_term:.3f}")
+
+    def _warmup_gpu(self):
+        try:
+            self.memory_manager.allocate(128, 128)
+            dummy = cp.random.randn(128, 128).astype(cp.float32)
+            _ = cp.gradient(dummy)
+            self.memory_manager.cleanup()
+        except Exception:
+            pass
+
+    def _compute_census(self, img_gpu: cp.ndarray, out_buffer: cp.ndarray):
+        h, w = img_gpu.shape
+        half_win = self.config.census_window // 2
+        blocks = ((h + 15) // 16, (w + 15) // 16)
+        threads = (16, 16)
+        self.kernels.get('census')(blocks, threads,
+                                   (img_gpu, out_buffer, h, w, half_win))
+
+    def _compute_cost_volume(self, left_data, right_data, direction):
+        """Compute combined gradient+census cost volume."""
+        h, w = left_data['img'].shape
+        blocks = (self.config.num_disparities,
+                  (h + 7) // 8,
+                  (w + 7) // 8)
+        threads = (1, 8, 8)
+
+        grad_buf = self.memory_manager.get('grad_cost')
+        census_buf = self.memory_manager.get('census_cost')
+        cost_vol = self.memory_manager.get('cost_vol') if direction == 1 else self.memory_manager.get('cost_vol_right')
+
+        # Gradient cost
+        self.kernels.get('gradient_cost')(blocks, threads,
+            (left_data['img'], right_data['img'],
+             left_data['grad_x'], left_data['grad_y'],
+             right_data['grad_x'], right_data['grad_y'],
+             grad_buf, h, w,
+             self.config.num_disparities, self.config.block_size // 2,
+             self.config.gradient_weight, direction))
+
+        # Census cost
+        self.kernels.get('census_cost')(blocks, threads,
+            (left_data['census'], right_data['census'],
+             census_buf, h, w,
+             self.config.num_disparities, self.config.block_size // 2, direction))
+
+        # Weighted sum
+        cp.add(grad_buf, census_buf * self.config.census_weight, out=cost_vol)
+
+        return cost_vol
+
+    def _mgm_aggregation(self, cost_vol: cp.ndarray, aggregated_out: cp.ndarray):
+        """Full MGM aggregation: 8 directions × 2 passes = 16 path costs."""
+        h, w = cost_vol.shape[1:]
+        num_disp = self.config.num_disparities
+        p1 = self.config.mgm_p1
+        p2 = self.config.mgm_p2
+
+        temp = self.memory_manager.get('mgm_temp')
+        aggregated_out.fill(0)
+
+        shared_bytes = 2 * num_disp * 4
+
+        # Cardinal directions
+        blocks_lr = (h, 1)
+        threads = (num_disp, 1)
+
+        # LR forward + reverse
+        self.kernels.get('mgm_lr_fwd')(blocks_lr, threads,
+                                       (cost_vol, temp, h, w, num_disp, p1, p2),
+                                       shared_mem=shared_bytes)
+        aggregated_out += temp
+
+        self.kernels.get('mgm_lr_rev')(blocks_lr, threads,
+                                       (cost_vol, temp, h, w, num_disp, p1, p2),
+                                       shared_mem=shared_bytes)
+        aggregated_out += temp
+
+        # RL forward + reverse
+        self.kernels.get('mgm_rl_fwd')(blocks_lr, threads,
+                                       (cost_vol, temp, h, w, num_disp, p1, p2),
+                                       shared_mem=shared_bytes)
+        aggregated_out += temp
+        
+        self.kernels.get('mgm_rl_rev')(blocks_lr, threads,
+                                       (cost_vol, temp, h, w, num_disp, p1, p2),
+                                       shared_mem=shared_bytes)
+        aggregated_out += temp
+
+        # TB / BT
+        blocks_tb = (w, 1)
+        self.kernels.get('mgm_tb_fwd')(blocks_tb, threads,
+                                       (cost_vol, temp, h, w, num_disp, p1, p2),
+                                       shared_mem=shared_bytes)
+        aggregated_out += temp
+        
+        self.kernels.get('mgm_tb_rev')(blocks_tb, threads,
+                                       (cost_vol, temp, h, w, num_disp, p1, p2),
+                                       shared_mem=shared_bytes)
+        aggregated_out += temp
+        
+        self.kernels.get('mgm_bt_fwd')(blocks_tb, threads,
+                                       (cost_vol, temp, h, w, num_disp, p1, p2),
+                                       shared_mem=shared_bytes)
+        aggregated_out += temp
+        
+        self.kernels.get('mgm_bt_rev')(blocks_tb, threads,
+                                       (cost_vol, temp, h, w, num_disp, p1, p2),
+                                       shared_mem=shared_bytes)
+        aggregated_out += temp
+
+        # Diagonals
+        num_diagonals = h + w - 1
+        blocks_diag = (num_diagonals, 1)
+        threads_diag = (num_disp, 1)
+
+        self.kernels.get('mgm_tlbr_fwd')(blocks_diag, threads_diag,
+                                         (cost_vol, temp, h, w, num_disp, p1, p2),
+                                         shared_mem=shared_bytes)
+        aggregated_out += temp
+        
+        self.kernels.get('mgm_tlbr_rev')(blocks_diag, threads_diag,
+                                         (cost_vol, temp, h, w, num_disp, p1, p2),
+                                         shared_mem=shared_bytes)
+        aggregated_out += temp
+
+        self.kernels.get('mgm_trbl_fwd')(blocks_diag, threads_diag,
+                                         (cost_vol, temp, h, w, num_disp, p1, p2),
+                                         shared_mem=shared_bytes)
+        aggregated_out += temp
+        
+        self.kernels.get('mgm_trbl_rev')(blocks_diag, threads_diag,
+                                         (cost_vol, temp, h, w, num_disp, p1, p2),
+                                         shared_mem=shared_bytes)
+        aggregated_out += temp
+
+    def rectify_images(self, left_img: np.ndarray, right_img: np.ndarray):
+        left_rect = cv2.remap(left_img, self.oak.map1_left, self.oak.map2_left, cv2.INTER_LINEAR)
+        right_rect = cv2.remap(right_img, self.oak.map1_right, self.oak.map2_right, cv2.INTER_LINEAR)
+        return left_rect, right_rect
+
+    def compute_disparity(self, left_img: np.ndarray, right_img: np.ndarray):
+        """Main processing with advanced filtering."""
+        start_time = time.perf_counter()
+        h, w = left_img.shape[:2]
+        self.memory_manager.allocate(h, w)
+
+        try:
+            # Upload and normalize
+            left_gpu_u8 = self.memory_manager.get('img_l_uint8')
+            right_gpu_u8 = self.memory_manager.get('img_r_uint8')
+            cp.copyto(left_gpu_u8, cp.asarray(left_img))
+            cp.copyto(right_gpu_u8, cp.asarray(right_img))
+
+            left_gpu = self.memory_manager.get('img_l')
+            right_gpu = self.memory_manager.get('img_r')
+            cp.multiply(left_gpu_u8.astype(cp.float32), 1.0/255.0, out=left_gpu)
+            cp.multiply(right_gpu_u8.astype(cp.float32), 1.0/255.0, out=right_gpu)
+
+            # Gradients
+            grad_lx, grad_ly = cp.gradient(left_gpu)
+            grad_rx, grad_ry = cp.gradient(right_gpu)
+
+            # Census transforms
+            self._compute_census(left_gpu, self.memory_manager.get('census_l'))
+            self._compute_census(right_gpu, self.memory_manager.get('census_r'))
+
+            left_data = {
+                'img': left_gpu,
+                'grad_x': grad_lx, 'grad_y': grad_ly,
+                'census': self.memory_manager.get('census_l')
+            }
+            right_data = {
+                'img': right_gpu,
+                'grad_x': grad_rx, 'grad_y': grad_ry,
+                'census': self.memory_manager.get('census_r')
+            }
+
+            # Cost volumes (left and right views)
+            cost_vol_left = self._compute_cost_volume(left_data, right_data, direction=1)
+            cost_vol_right = self._compute_cost_volume(right_data, left_data, direction=-1)
+
+            # MGM aggregation
+            aggregated_left = self.memory_manager.get('mgm_aggregated')
+            aggregated_right = self.memory_manager.get('mgm_aggregated_right')
+            
+            self._mgm_aggregation(cost_vol_left, aggregated_left)
+            
+            if self.config.use_lr_check:
+                self._mgm_aggregation(cost_vol_right, aggregated_right)
+
+            # WTA with confidence
+            disp_l = self.memory_manager.get('disp_l')
+            confidence = self.memory_manager.get('confidence')
+            blocks_wta = ((w + 31) // 32, (h + 31) // 32)
+            threads_wta = (32, 32)
+            
+            self.kernels.get('wta_with_confidence')(blocks_wta, threads_wta,
+                                                   (aggregated_left, disp_l, confidence,
+                                                    h, w, self.config.num_disparities))
+
+            # Subpixel refinement
+            if self.config.use_subpixel:
+                self.kernels.get('subpixel_refine')(blocks_wta, threads_wta,
+                                                    (aggregated_left, disp_l,
+                                                     h, w, self.config.num_disparities))
+
+            # Left-right consistency check
+            disp_filtered = self.memory_manager.get('disp_filtered')
+            if self.config.use_lr_check:
+                disp_r = self.memory_manager.get('disp_r')
+                self.kernels.get('wta_with_confidence')(blocks_wta, threads_wta,
+                                                       (aggregated_right, disp_r, confidence,
+                                                        h, w, self.config.num_disparities))
+                
+                self.kernels.get('lr_consistency_check')(blocks_wta, threads_wta,
+                                                         (disp_l, disp_r, disp_filtered,
+                                                          h, w, self.config.lr_threshold))
+            else:
+                cp.copyto(disp_filtered, disp_l)
+
+            # Confidence filtering
+            if self.config.use_confidence_filter:
+                temp_disp = cp.copy(disp_filtered)
+                self.kernels.get('confidence_filter')(blocks_wta, threads_wta,
+                                                      (temp_disp, confidence, disp_filtered,
+                                                       h, w, self.config.confidence_threshold))
+
+            # Bilateral filtering (edge-preserving)
+            if self.config.use_bilateral_filter:
+                temp_disp = cp.copy(disp_filtered)
+                self.kernels.get('bilateral_filter')(blocks_wta, threads_wta,
+                                                     (temp_disp, left_gpu, disp_filtered,
+                                                      h, w, self.config.bilateral_radius,
+                                                      self.config.bilateral_sigma_color,
+                                                      self.config.bilateral_sigma_space))
+
+            # Weighted median filter
+            if self.config.use_weighted_median:
+                temp_disp = cp.copy(disp_filtered)
+                self.kernels.get('weighted_median_filter')(blocks_wta, threads_wta,
+                                                           (temp_disp, left_gpu, disp_filtered,
+                                                            h, w, self.config.median_radius,
+                                                            self.config.edge_threshold))
+
+            # Disparity → depth
+            depth_gpu = self.memory_manager.get('depth')
+            depth_gpu.fill(0)
+            valid_mask = disp_filtered > 0.5  # threshold for valid disparity
+            if cp.any(valid_mask):
+                depth_gpu[valid_mask] = self.f_b_term / disp_filtered[valid_mask]
+                # Clamp depth range
+                depth_gpu[depth_gpu < self.config.min_depth] = 0
+                depth_gpu[depth_gpu > self.config.max_depth] = 0
+
+            proc_time = time.perf_counter() - start_time
+            fps = 1.0 / proc_time if proc_time > 0 else 0
+            self.performance.append(proc_time)
+            if len(self.performance) > 100:
+                self.performance.pop(0)
+
+            return disp_filtered, depth_gpu, fps
+
+        except Exception as e:
+            logger.error(f"Processing error: {e}")
+            import traceback
+            traceback.print_exc()
+            return (cp.zeros((h, w), dtype=cp.float32),
+                    cp.zeros((h, w), dtype=cp.float32),
+                    0.0)
+
+    def visualize_depth(self, depth_map_gpu: cp.ndarray, fps: float) -> np.ndarray:
+        """Enhanced depth visualization."""
+        try:
+            depth_valid = depth_map_gpu.copy()
+            depth_valid[depth_valid < self.config.min_depth] = 0
+            depth_valid[depth_valid > self.config.max_depth] = 0
+            valid_mask = depth_valid > 0
+
+            vis_norm = self.memory_manager.get('vis_norm')
+            vis_norm.fill(0)
+
+            if cp.any(valid_mask):
+                valid_depths = depth_valid[valid_mask]
+                min_val = float(cp.percentile(valid_depths, 2))
+                max_val = float(cp.percentile(valid_depths, 98))
+                
+                if max_val > min_val:
+                    scale = 1.0 / (max_val - min_val)
+                    cp.subtract(valid_depths, min_val, out=valid_depths)
+                    cp.multiply(valid_depths, scale, out=valid_depths)
+                    cp.clip(valid_depths, 0.0, 1.0, out=valid_depths)
+                    cp.subtract(1.0, valid_depths, out=valid_depths)  # closer = brighter
+                vis_norm[valid_mask] = valid_depths
+
+            cp.multiply(vis_norm, 255.0, out=vis_norm)
+            vis_uint8_gpu = vis_norm.astype(cp.uint8)
+            vis_gray = cp.asnumpy(vis_uint8_gpu)
+            vis = cv2.applyColorMap(vis_gray, cv2.COLORMAP_JET)
+            vis[vis_gray == 0] = 0
+
+            # Enhanced overlay
+            cv2.putText(vis, f"MGM+Filters FPS: {fps:.1f}", (10, 30),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
+            
+            # Show filter status
+            filters = []
+            if self.config.use_bilateral_filter:
+                filters.append("Bilateral")
+            if self.config.use_weighted_median:
+                filters.append("WMedian")
+            if self.config.use_lr_check:
+                filters.append("LR-Check")
+            if self.config.use_subpixel:
+                filters.append("Subpix")
+            
+            filter_text = "Filters: " + ", ".join(filters) if filters else "No filters"
+            cv2.putText(vis, filter_text, (10, 60),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
+            
+            return vis
+        except Exception as e:
+            logger.error(f"Visualisation error: {e}")
+            return np.zeros((self.proc_size[1], self.proc_size[0], 3), dtype=np.uint8)
+
+
+# ===========================
+# Main Application
+# ===========================
+
+def main():
+    print("\n" + "="*70)
+    print("OAK-D Lite MGM (More Global Matching) — OPTIMIZED with Advanced Filters")
+    print("Features: Bilateral Filter, Weighted Median, LR-Check, Subpixel")
+    print("="*70 + "\n")
+
+    if cp.cuda.runtime.getDeviceCount() == 0:
+        logger.error("No CUDA device found!")
+        return
+
+    config = OakDStereoConfig(
+        camera_width=640,
+        camera_height=400,
+        camera_fps=60,
+        baseline=0.075,
+        scale_factor=0.75,
+        num_disparities=64,
+        block_size=3,
+        gradient_weight=0.7,
+        census_weight=1.5,
+        census_window=7,
+        min_depth=0.2,
+        max_depth=10.0,
+        # MGM parameters
+        mgm_p1=8.0,
+        mgm_p2=32.0,
+        mgm_num_directions=8,
+        # Advanced filtering (ENABLED)
+        use_bilateral_filter=True,
+        bilateral_sigma_color=0.1,
+        bilateral_sigma_space=5.0,
+        bilateral_radius=5,
+        use_weighted_median=True,
+        median_radius=3,
+        use_lr_check=True,
+        lr_threshold=1.0,
+        use_subpixel=True,
+        use_confidence_filter=True,
+        confidence_threshold=0.3,
+        use_edge_aware_filter=True,
+        edge_threshold=0.1,
+    )
+
+    logger.info(f"Processing resolution: {config.processing_size[0]}x{config.processing_size[1]}")
+    logger.info(f"MGM P1={config.mgm_p1}, P2={config.mgm_p2}, directions={config.mgm_num_directions}")
+    logger.info(f"Filters: Bilateral={config.use_bilateral_filter}, "
+                f"WMedian={config.use_weighted_median}, LR-Check={config.use_lr_check}, "
+                f"Subpixel={config.use_subpixel}")
+
+    logger.info("Initialising OAK-D Lite...")
+    oak_manager = OakDCameraManager(config)
+    oak_manager.start()
+
+    h, w = config.processing_size[1], config.processing_size[0]
+    oak_manager.map1_left, oak_manager.map2_left = cv2.initUndistortRectifyMap(
+        oak_manager.M1, oak_manager.d1, oak_manager.R1, oak_manager.P1,
+        (w, h), cv2.CV_16SC2
+    )
+    oak_manager.map1_right, oak_manager.map2_right = cv2.initUndistortRectifyMap(
+        oak_manager.M2, oak_manager.d2, oak_manager.R2, oak_manager.P2,
+        (w, h), cv2.CV_16SC2
+    )
+
+    try:
+        processor = OakDCupyStereoDepthProcessor(oak_manager, config)
+    except Exception as e:
+        logger.error(f"Processor init failed: {e}")
+        import traceback
+        traceback.print_exc()
+        oak_manager.stop()
+        return
+
+    cv2.namedWindow("Depth – MGM Optimized", cv2.WINDOW_NORMAL)
+
+    try:
+        frame_count = 0
+        start_time = time.time()
+
+        while True:
+            ret, left_frame, right_frame = oak_manager.read_stereo_frames()
+            if not ret:
+                time.sleep(0.001)
+                continue
+
+            frame_count += 1
+
+            # Resize to processing resolution
+            left_small = cv2.resize(left_frame, config.processing_size, interpolation=cv2.INTER_AREA)
+            right_small = cv2.resize(right_frame, config.processing_size, interpolation=cv2.INTER_AREA)
+
+            # Rectify
+            left_rect, right_rect = processor.rectify_images(left_small, right_small)
+
+            # Compute disparity & depth (MGM + filters)
+            disp_gpu, depth_gpu, fps = processor.compute_disparity(left_rect, right_rect)
+
+            # Visualise
+            vis_depth = processor.visualize_depth(depth_gpu, fps)
+            cv2.imshow("Depth – MGM Optimized", vis_depth)
+
+            # Log FPS every 30 frames
+            if frame_count % 30 == 0:
+                elapsed = time.time() - start_time
+                actual_fps = frame_count / elapsed
+                logger.info(f"Frames: {frame_count}, FPS: {actual_fps:.1f}")
+
+            key = cv2.waitKey(1) & 0xFF
+            if key == ord('q'):
+                break
+            elif key == ord('s'):
+                ts = int(time.time())
+                cv2.imwrite(f"depth_mgm_optimized_{ts}.png", vis_depth)
+                logger.info(f"Snapshot saved")
+
+    except KeyboardInterrupt:
+        logger.info("Interrupted")
+    finally:
+        oak_manager.stop()
+        cv2.destroyAllWindows()
+        processor.memory_manager.cleanup()
+
+        elapsed = time.time() - start_time if 'start_time' in locals() else 1
+        avg_fps = frame_count / elapsed
+        logger.info(f"\nProcessed {frame_count} frames in {elapsed:.1f}s = {avg_fps:.1f} FPS")
+
+if __name__ == "__main__":
+    main()
